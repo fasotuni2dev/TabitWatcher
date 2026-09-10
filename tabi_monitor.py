@@ -39,6 +39,9 @@ SITES = [
     {"name": "GoRouter", "slug": "gorouter", "url": "https://gorouter.app"},
 ]
 
+# How many models must be listed on /api/pricing to count as "live"
+MODEL_THRESHOLD = 0  # notify when count > this
+
 STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".monitor_state")
 
 def log(msg):
@@ -89,7 +92,8 @@ def read_state():
 
 def write_state(states):
     """Only persist states that are open or closed — never unknown."""
-    clean = {k: v for k, v in states.items() if v in ("open", "closed")}
+    clean = {k: v for k, v in states.items()
+             if v in ("open", "closed", "live", "empty")}
     try:
         with open(STATE_FILE, "w") as f:
             f.write(json.dumps(clean))
@@ -163,6 +167,54 @@ async def check_site(site, retry_on_closed=True):
     
     return status, detail
 
+async def check_models(site):
+    """Hit /api/pricing and count enabled models.
+
+    Returns (status, count, names, detail) where status is
+    'live' (count > threshold), 'empty' (count == 0), or 'unknown'.
+    """
+    url = f"{site['url']}/api/pricing"
+
+    def _fetch():
+        cache_buster = int(time.time())
+        req = urllib.request.Request(
+            f"{url}?_t={cache_buster}",
+            headers={
+                "User-Agent": "Mozilla/5.0 (compatible; RegistrationMonitor/1.0)",
+                "Accept": "application/json",
+                "Cache-Control": "no-cache",
+                "Pragma": "no-cache",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return json.loads(resp.read().decode())
+
+    try:
+        data = await asyncio.to_thread(_fetch)
+        if data.get("success") is not True:
+            return "unknown", 0, [], f"success flag not true: {data.get('success')!r}"
+        models = data.get("data")
+        if not isinstance(models, list):
+            return "unknown", 0, [], f"'data' not a list: {type(models).__name__}"
+        count = len(models)
+        names = []
+        for m in models[:25]:
+            if isinstance(m, dict):
+                names.append(str(m.get("model_name") or m.get("model")
+                                 or m.get("name") or "?"))
+            else:
+                names.append(str(m))
+        log(f"{site['name']}: /api/pricing -> {count} model(s)")
+        if count > MODEL_THRESHOLD:
+            return "live", count, names, f"{count} models listed"
+        return "empty", count, names, "0 models listed"
+    except json.JSONDecodeError as e:
+        return "unknown", 0, [], f"invalid JSON from {url}: {e}"
+    except urllib.error.HTTPError as e:
+        return "unknown", 0, [], f"HTTP {e.code} from {url}"
+    except Exception as e:
+        return "unknown", 0, [], f"fetch error for {url}: {e}"
+
 async def run_once():
     prev_all = read_state()
     
@@ -226,7 +278,70 @@ async def run_once():
         
         # Persist only known states (open/closed)
         prev_all[site["slug"]] = status
-    
+
+    # ------------------- models availability -------------------
+    log("Checking /api/pricing model counts (cache-busted HTTP)")
+    for site in SITES:
+        mkey = site["slug"] + "_models"
+        try:
+            mstatus, count, names, mdetail = await check_models(site)
+        except Exception as e:
+            mstatus, count, names, mdetail = "unknown", 0, [], f"check error: {e}"
+
+        log(f"{site['name']} models: {mstatus.upper()} - {mdetail}")
+        mprev = prev_all.get(mkey, None)
+
+        # Double-confirm "live" before notifying (avoid false positives)
+        if mstatus == "live":
+            log(f"{site['name']}: models live signal - confirming in 5s...")
+            await asyncio.sleep(5)
+            try:
+                mstatus2, count2, names2, mdetail2 = await check_models(site)
+                log(f"{site['name']} models confirmation: {mstatus2.upper()} - {mdetail2}")
+                if mstatus2 == "live":
+                    count, names, mdetail = count2, names2, mdetail2
+                else:
+                    mstatus = "unknown"
+                    mdetail = f"first pass live ({count}), confirmation said {mstatus2}"
+            except Exception as e:
+                mstatus, mdetail = "unknown", f"confirmation error: {e}"
+
+        if mstatus == "unknown":
+            log(f"{site['name']}: models unknown — no notification, keeping last known state '{mprev}'.")
+            continue
+
+        if mprev is None:
+            # First run: if models are ALREADY there, notify — you asked
+            # to be told when models exist, and silence here would hide
+            # an existing stock forever.
+            log(f"{site['name']}: first models check — recording state '{mstatus}'"
+                + (" (models present, notifying)." if mstatus == "live" else "."))
+            prev_all[mkey] = mstatus
+            if mstatus == "live":
+                notify(
+                    f"🧠 {site['name']} has {count} model(s) available!",
+                    f"{mdetail}\n"
+                    f"Models: {', '.join(names) if names else '(names unavailable)'}\n"
+                    f"{site['url']}/pricing\n\n"
+                    f"Checked at {datetime.now(timezone.utc):%Y-%m-%d %H:%M} UTC."
+                )
+            continue
+
+        if mstatus == "live" and mprev != "live":
+            notify(
+                f"🧠 {site['name']} models are LIVE ({count})!",
+                f"{mdetail}\n"
+                f"Models: {', '.join(names) if names else '(names unavailable)'}\n"
+                f"{site['url']}/pricing\n\n"
+                f"Checked at {datetime.now(timezone.utc):%Y-%m-%d %H:%M} UTC."
+            )
+        elif mstatus == "empty" and mprev == "live":
+            notify(f"🕳️ {site['name']} models back to 0.", mdetail)
+        else:
+            log(f"{site['name']}: no notification (models state {mprev} -> {mstatus}).")
+
+        prev_all[mkey] = mstatus
+
     write_state(prev_all)
     return prev_all
 
