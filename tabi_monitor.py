@@ -36,7 +36,7 @@ from datetime import datetime, timezone
 
 SITES = [
     {"name": "TabiToken", "slug": "tabitoken", "url": "https://tabitoken.com"},
-    {"name": "GoRouter", "slug": "gorouter", "url": "https://gorouter.app"},
+    {"name": "kidqzz", "slug": "kidqzz", "url": "https://napi.kid1412.qzz.io"},
 ]
 
 # How many models must be listed on /api/pricing to count as "live"
